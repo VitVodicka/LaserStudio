@@ -223,12 +223,34 @@ export default function App() {
     setTool('select');
   };
 
-  const handleDeleteSelected = () => {
+  const handleDeleteSelected = useCallback(() => {
     if (!selectedId) return;
     const next = shapes.filter((s) => s.id !== selectedId);
     commitShapes(next);
     setSelectedId(next[0]?.id ?? null);
-  };
+  }, [selectedId, shapes, commitShapes]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Delete') return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (selectedId) {
+        e.preventDefault();
+        handleDeleteSelected();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedId, handleDeleteSelected]);
 
   const selectedShape = useMemo(
     () => shapes.find((s) => s.id === selectedId) ?? null,

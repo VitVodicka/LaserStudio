@@ -182,4 +182,46 @@ describe('ILDA Format 5 Exporter & Safety Optimizer (Phase 3)', () => {
     expect(frames[0].points[0].blanked).toBe(true);
     expect(frames[0].points[frames[0].points.length - 1].lastPoint).toBe(true);
   });
+
+  it('renders digit 0 as a single closed stroke without a diagonal slash', () => {
+    const shape: LaserShape = {
+      id: 'zero',
+      type: 'text',
+      x: 0,
+      y: 0,
+      width: 0.4,
+      height: 0.4,
+      rotation: 0,
+      color: '#ffff00',
+      text: '0',
+    };
+    const { points } = optimizeShapesToIldaPoints([shape]);
+    // Count blank->lit transitions (number of strokes)
+    let strokes = 0;
+    for (let i = 1; i < points.length; i++) {
+      if (points[i - 1].blanked && !points[i].blanked) strokes++;
+    }
+    expect(strokes).toBe(1);
+  });
+
+  it('overdraws circle slightly past 360° so physical galvos close the loop', () => {
+    const circle: LaserShape = {
+      id: 'c1',
+      type: 'circle',
+      x: 0,
+      y: 0,
+      width: 0.5,
+      height: 0.5,
+      rotation: 0,
+      color: '#00ff00',
+    };
+    const { points, report } = optimizeShapesToIldaPoints([circle]);
+    const lit = points.filter((p) => !p.blanked);
+    expect(report.maxLitStep).toBeLessThanOrEqual(CONSERVATIVE_SCANNER.maxLitStep);
+    expect(lit.length).toBeGreaterThan(36);
+    // Start is at angle 0 (y = 0, x > 0); end should have swept slightly past 0° (y > 0)
+    expect(lit[0].x).toBeGreaterThan(0);
+    expect(Math.abs(lit[0].y)).toBeLessThan(10);
+    expect(lit[lit.length - 1].y).toBeGreaterThan(0);
+  });
 });

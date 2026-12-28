@@ -137,9 +137,10 @@ export function getShapeLocalStrokes(shape: LaserShape): NormPoint[][] {
         ],
       ];
     case 'circle': {
-      const segs = 32;
+      const segs = 36;
+      const overlap = 2; // small overdraw so galvo scanners fully close the loop before blanking
       const ring: NormPoint[] = [];
-      for (let i = 0; i <= segs; i++) {
+      for (let i = 0; i <= segs + overlap; i++) {
         const a = (i / segs) * Math.PI * 2;
         ring.push({ x: Math.cos(a) * 0.5, y: Math.sin(a) * 0.5 });
       }
