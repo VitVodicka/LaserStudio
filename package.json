@@ -14,13 +14,16 @@
     "appId": "cz.laserstudio.phoenix3000",
     "productName": "Laser Studio",
     "directories": {
-      "output": "release"
+      "output": "release",
+      "buildResources": "build"
     },
     "files": [
       "dist/**/*",
-      "electron/**/*"
+      "electron/**/*",
+      "build/icon.png"
     ],
     "win": {
+      "icon": "build/icon.ico",
       "target": [
         {
           "target": "nsis",
@@ -34,8 +37,16 @@
     },
     "nsis": {
       "oneClick": false,
+      "perMachine": false,
       "allowToChangeInstallationDirectory": true,
-      "language": "1029"
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Laser Studio",
+      "language": "1029",
+      "artifactName": "LaserStudio-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "LaserStudio-Portable-${version}.${ext}"
     }
   },
   "dependencies": {
