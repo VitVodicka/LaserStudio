@@ -358,114 +358,158 @@ export function optimizeShapesToIldaPoints(shapes: LaserShape[]): {
   points.push({ x: 0, y: 0, r: 0, g: 0, b: 0, blanked: true });
 
   for (const shape of shapes) {
-    const strokesNorm = transformShapeStrokesNorm(shape);
+    const localStrokes = getShapeLocalStrokes(shape);
+    const offsets = getThicknessOffsets(shape);
     const rgb = hexToRgb(shape.color);
+    const isSmooth = shape.type === 'circle' || shape.type === 'freehand';
 
-    for (const strokeNorm of strokesNorm) {
-      if (strokeNorm.length < 2) continue;
+    for (const localStroke of localStrokes) {
+      if (localStroke.length < 2) continue;
 
-      const verts: Vec2[] = strokeNorm.map((p) => ({
+      const worldBase: Vec2[] = localStroke.map((pt) => localToWorldPoint(pt, shape));
+      const isClosed =
+        Math.hypot(
+          worldBase[0].x - worldBase[worldBase.length - 1].x,
+          worldBase[0].y - worldBase[worldBase.length - 1].y
+        ) < 0.005;
+
+      // Single-beam protection: skip degenerate tiny strokes
+      const baseIlda: Vec2[] = worldBase.map((p) => ({
         x: normToIlda(p.x),
         y: normToIlda(p.y),
       }));
-
-      // Single-beam protection: skip degenerate tiny strokes
-      const minX = Math.min(...verts.map((v) => v.x));
-      const maxX = Math.max(...verts.map((v) => v.x));
-      const minY = Math.min(...verts.map((v) => v.y));
-      const maxY = Math.max(...verts.map((v) => v.y));
+      const minX = Math.min(...baseIlda.map((v) => v.x));
+      const maxX = Math.max(...baseIlda.map((v) => v.x));
+      const minY = Math.min(...baseIlda.map((v) => v.y));
+      const maxY = Math.max(...baseIlda.map((v) => v.y));
       if (maxX - minX < 80 && maxY - minY < 80) {
         continue;
       }
 
-      const first = verts[0];
+      // Chain thickness passes continuously per stroke (ping-pong on open strokes)
+      // to eliminate inter-pass blanking jumps, settle dwells, and redundant corner dwells.
+      for (let passIdx = 0; passIdx < offsets.length; passIdx++) {
+        const off = offsets[passIdx];
+        const passVerts: Vec2[] = worldBase.map((p) => ({
+          x: normToIlda(Math.max(-0.98, Math.min(0.98, p.x + off.x))),
+          y: normToIlda(Math.max(-0.98, Math.min(0.98, p.y + off.y))),
+        }));
 
-      // 1. Blanked travel from cursor to stroke start
-      const travel = interpolateSegment(
-        cursor,
-        first,
-        CONSERVATIVE_SCANNER.maxBlankStep,
-        false
-      );
-      for (const p of travel) {
-        points.push({ x: p.x, y: p.y, r: 0, g: 0, b: 0, blanked: true });
-      }
-
-      // 2. Blanked settle dwell before laser ON
-      for (let d = 0; d < CONSERVATIVE_SCANNER.blankSettleDwell; d++) {
-        points.push({ x: first.x, y: first.y, r: 0, g: 0, b: 0, blanked: true });
-      }
-
-      // 3. Laser ON + start dwell
-      const startDwell =
-        shape.type === 'circle' || shape.type === 'freehand'
-          ? 1
-          : CONSERVATIVE_SCANNER.cornerDwell;
-      for (let d = 0; d < startDwell; d++) {
-        points.push({
-          x: first.x,
-          y: first.y,
-          r: rgb.r,
-          g: rgb.g,
-          b: rgb.b,
-          blanked: false,
-        });
-      }
-
-      // 4. Trace segments
-      for (let i = 1; i < verts.length; i++) {
-        const prev = verts[i - 1];
-        const next = verts[i];
-        const seg = interpolateSegment(
-          prev,
-          next,
-          CONSERVATIVE_SCANNER.maxLitStep,
-          false
-        );
-        for (const p of seg) {
-          points.push({
-            x: p.x,
-            y: p.y,
-            r: rgb.r,
-            g: rgb.g,
-            b: rgb.b,
-            blanked: false,
-          });
+        if (!isClosed && passIdx % 2 === 1) {
+          passVerts.reverse();
         }
 
-        // Sharp corners need dwell; smooth curves (circle/freehand) don't need extra dwell
-        const isSmooth = shape.type === 'circle' || shape.type === 'freehand';
-        const dwellCount = isSmooth
-          ? i === verts.length - 1
-            ? 1
-            : 0
-          : i === verts.length - 1
-          ? CONSERVATIVE_SCANNER.cornerDwell
-          : CONSERVATIVE_SCANNER.cornerDwell - 1;
+        const first = passVerts[0];
+        const isFirstPass = passIdx === 0;
+        const isLastPass = passIdx === offsets.length - 1;
 
-        for (let d = 0; d < dwellCount; d++) {
-          points.push({
-            x: next.x,
-            y: next.y,
-            r: rgb.r,
-            g: rgb.g,
-            b: rgb.b,
-            blanked: false,
-          });
+        if (isFirstPass) {
+          // 1. Blanked travel from cursor to stroke start
+          const travel = interpolateSegment(
+            cursor,
+            first,
+            CONSERVATIVE_SCANNER.maxBlankStep,
+            false
+          );
+          for (const p of travel) {
+            points.push({ x: p.x, y: p.y, r: 0, g: 0, b: 0, blanked: true });
+          }
+
+          // 2. Blanked settle dwell before laser ON
+          for (let d = 0; d < CONSERVATIVE_SCANNER.blankSettleDwell; d++) {
+            points.push({ x: first.x, y: first.y, r: 0, g: 0, b: 0, blanked: true });
+          }
+
+          // 3. Laser ON + start dwell
+          const startDwell = isSmooth ? 1 : CONSERVATIVE_SCANNER.cornerDwell;
+          for (let d = 0; d < startDwell; d++) {
+            points.push({
+              x: first.x,
+              y: first.y,
+              r: rgb.r,
+              g: rgb.g,
+              b: rgb.b,
+              blanked: false,
+            });
+          }
+        } else {
+          // Continuous micro-transition onto the next offset pass (no blanking jump!)
+          const bridge = interpolateSegment(
+            cursor,
+            first,
+            CONSERVATIVE_SCANNER.maxLitStep,
+            false
+          );
+          for (const p of bridge) {
+            points.push({
+              x: p.x,
+              y: p.y,
+              r: rgb.r,
+              g: rgb.g,
+              b: rgb.b,
+              blanked: false,
+            });
+          }
         }
-        cursor = next;
-      }
 
-      // 5. Blanked settle at stroke end
-      for (let d = 0; d < CONSERVATIVE_SCANNER.blankSettleDwell; d++) {
-        points.push({
-          x: cursor.x,
-          y: cursor.y,
-          r: 0,
-          g: 0,
-          b: 0,
-          blanked: true,
-        });
+        // 4. Trace segments
+        for (let i = 1; i < passVerts.length; i++) {
+          const prev = passVerts[i - 1];
+          const next = passVerts[i];
+          const seg = interpolateSegment(
+            prev,
+            next,
+            CONSERVATIVE_SCANNER.maxLitStep,
+            false
+          );
+          for (const p of seg) {
+            points.push({
+              x: p.x,
+              y: p.y,
+              r: rgb.r,
+              g: rgb.g,
+              b: rgb.b,
+              blanked: false,
+            });
+          }
+
+          // Primary pass gets full corner dwell; extra thickness passes skip redundant dwells
+          const dwellCount = isFirstPass
+            ? isSmooth
+              ? i === passVerts.length - 1
+                ? 1
+                : 0
+              : i === passVerts.length - 1
+              ? CONSERVATIVE_SCANNER.cornerDwell
+              : CONSERVATIVE_SCANNER.cornerDwell - 1
+            : 0;
+
+          for (let d = 0; d < dwellCount; d++) {
+            points.push({
+              x: next.x,
+              y: next.y,
+              r: rgb.r,
+              g: rgb.g,
+              b: rgb.b,
+              blanked: false,
+            });
+          }
+          cursor = next;
+        }
+
+        // 5. Blanked settle only after the final pass of this stroke
+        if (isLastPass) {
+          for (let d = 0; d < CONSERVATIVE_SCANNER.blankSettleDwell; d++) {
+            points.push({
+              x: cursor.x,
+              y: cursor.y,
+              r: 0,
+              g: 0,
+              b: 0,
+              blanked: true,
+            });
+          }
+        }
       }
     }
   }

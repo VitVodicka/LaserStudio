@@ -291,8 +291,19 @@ describe('ILDA Format 5 Exporter & Safety Optimizer (Phase 3)', () => {
     expect(medStrokes.length).toBe(thinStrokes.length * 2);
     expect(thickStrokes.length).toBe(thinStrokes.length * 3);
 
-    const { report } = optimizeShapesToIldaPoints([{ ...base, thickness: 'thick' }]);
-    expect(report.maxLitStep).toBeLessThanOrEqual(CONSERVATIVE_SCANNER.maxLitStep);
+    const thinRes = optimizeShapesToIldaPoints([{ ...base, thickness: 'thin' }]);
+    const medRes = optimizeShapesToIldaPoints([{ ...base, thickness: 'medium' }]);
+    const thickRes = optimizeShapesToIldaPoints([{ ...base, thickness: 'thick' }]);
+    expect(thickRes.report.maxLitStep).toBeLessThanOrEqual(CONSERVATIVE_SCANNER.maxLitStep);
+    // Ping-pong chaining avoids duplicating blanking jumps between passes
+    expect(medRes.report.blankedPoints).toBeLessThanOrEqual(thinRes.report.blankedPoints + 4);
+    expect(thickRes.report.blankedPoints).toBeLessThanOrEqual(thinRes.report.blankedPoints + 4);
+
+    // 4-letter thick word should stay well under recommendedMaxPoints (800)
+    const wordThick = optimizeShapesToIldaPoints([
+      { ...base, text: 'AHOJ', width: 1.2, height: 0.4, thickness: 'thick' },
+    ]);
+    expect(wordThick.report.pointCount).toBeLessThan(CONSERVATIVE_SCANNER.recommendedMaxPoints);
   });
 
   it('exposes editable vertices and supports inverse world-to-local transforms', () => {
