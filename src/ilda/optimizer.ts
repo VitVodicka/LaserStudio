@@ -1,0 +1,426 @@
+import { IldaPoint, LaserShape, NormPoint, RgbColor, SafetyReport } from './types';
+import { textToStrokes } from './vectorFont';
+
+export const ILDA_MAX_COORD = 32767;
+export const ILDA_MIN_COORD = -32767;
+
+/**
+ * Conservative scanner settings for BeamZ Phoenix 3000 (20 kpps safe default).
+ */
+export const CONSERVATIVE_SCANNER = {
+  kpps: 20000,
+  maxLitStep: 800,
+  maxBlankStep: 1000,
+  cornerDwell: 3,
+  blankSettleDwell: 3,
+  recommendedMaxPoints: 800,
+  hardMaxPoints: 2500,
+} as const;
+
+export function hexToRgb(hex: string): RgbColor {
+  const clean = hex.replace('#', '').trim();
+  if (clean.length === 3) {
+    return {
+      r: parseInt(clean[0] + clean[0], 16) || 0,
+      g: parseInt(clean[1] + clean[1], 16) || 0,
+      b: parseInt(clean[2] + clean[2], 16) || 0,
+    };
+  }
+  if (clean.length >= 6) {
+    return {
+      r: parseInt(clean.slice(0, 2), 16) || 0,
+      g: parseInt(clean.slice(2, 4), 16) || 0,
+      b: parseInt(clean.slice(4, 6), 16) || 0,
+    };
+  }
+  return { r: 0, g: 255, b: 0 };
+}
+
+export function clampCoord(v: number): number {
+  return Math.max(ILDA_MIN_COORD, Math.min(ILDA_MAX_COORD, Math.round(v)));
+}
+
+export function normToIlda(v: number): number {
+  return clampCoord(v * ILDA_MAX_COORD);
+}
+
+interface Vec2 {
+  x: number;
+  y: number;
+}
+
+/**
+ * Ramer-Douglas-Peucker simplification for freehand strokes so scanner points stay lean.
+ */
+export function simplifyPolyline(pts: NormPoint[], epsilon = 0.015): NormPoint[] {
+  if (pts.length <= 2) return pts;
+  const first = pts[0];
+  const last = pts[pts.length - 1];
+  const dx = last.x - first.x;
+  const dy = last.y - first.y;
+  const lenSq = dx * dx + dy * dy;
+
+  let maxDist = 0;
+  let maxIdx = 0;
+  for (let i = 1; i < pts.length - 1; i++) {
+    let dist: number;
+    if (lenSq === 0) {
+      dist = Math.hypot(pts[i].x - first.x, pts[i].y - first.y);
+    } else {
+      const t = Math.max(
+        0,
+        Math.min(1, ((pts[i].x - first.x) * dx + (pts[i].y - first.y) * dy) / lenSq)
+      );
+      dist = Math.hypot(pts[i].x - (first.x + t * dx), pts[i].y - (first.y + t * dy));
+    }
+    if (dist > maxDist) {
+      maxDist = dist;
+      maxIdx = i;
+    }
+  }
+
+  if (maxDist > epsilon) {
+    const left = simplifyPolyline(pts.slice(0, maxIdx + 1), epsilon);
+    const right = simplifyPolyline(pts.slice(maxIdx), epsilon);
+    return [...left.slice(0, -1), ...right];
+  }
+  return [first, last];
+}
+
+function interpolateSegment(
+  from: Vec2,
+  to: Vec2,
+  maxStep: number,
+  includeStart: boolean
+): Vec2[] {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const dist = Math.hypot(dx, dy);
+  const steps = Math.max(1, Math.ceil(dist / maxStep));
+  const out: Vec2[] = [];
+  const startIdx = includeStart ? 0 : 1;
+  for (let i = startIdx; i <= steps; i++) {
+    const t = i / steps;
+    out.push({
+      x: clampCoord(from.x + dx * t),
+      y: clampCoord(from.y + dy * t),
+    });
+  }
+  return out;
+}
+
+/**
+ * Returns local strokes (in normalized [-0.5, 0.5] relative to shape width/height)
+ * for any supported shape type. Used by both canvas preview and ILDA optimizer.
+ */
+export function getShapeLocalStrokes(shape: LaserShape): NormPoint[][] {
+  switch (shape.type) {
+    case 'square':
+      return [
+        [
+          { x: -0.5, y: 0.5 },
+          { x: 0.5, y: 0.5 },
+          { x: 0.5, y: -0.5 },
+          { x: -0.5, y: -0.5 },
+          { x: -0.5, y: 0.5 },
+        ],
+      ];
+    case 'line':
+      return [[{ x: -0.5, y: 0 }, { x: 0.5, y: 0 }]];
+    case 'triangle':
+      return [
+        [
+          { x: 0, y: 0.5 },
+          { x: 0.5, y: -0.5 },
+          { x: -0.5, y: -0.5 },
+          { x: 0, y: 0.5 },
+        ],
+      ];
+    case 'circle': {
+      const segs = 32;
+      const ring: NormPoint[] = [];
+      for (let i = 0; i <= segs; i++) {
+        const a = (i / segs) * Math.PI * 2;
+        ring.push({ x: Math.cos(a) * 0.5, y: Math.sin(a) * 0.5 });
+      }
+      return [ring];
+    }
+    case 'star': {
+      const pts: NormPoint[] = [];
+      const spikes = 5;
+      for (let i = 0; i <= spikes * 2; i++) {
+        const r = i % 2 === 0 ? 0.5 : 0.21;
+        const a = (i / (spikes * 2)) * Math.PI * 2 + Math.PI / 2;
+        pts.push({ x: Math.cos(a) * r, y: Math.sin(a) * r });
+      }
+      return [pts];
+    }
+    case 'freehand': {
+      const raw = shape.points ?? [];
+      if (raw.length < 2) return [];
+      return [simplifyPolyline(raw, 0.012)];
+    }
+    case 'text':
+      return textToStrokes(shape.text ?? 'LASER');
+  }
+}
+
+export function transformShapeStrokesNorm(shape: LaserShape): NormPoint[][] {
+  const localStrokes = getShapeLocalStrokes(shape);
+  const rad = (shape.rotation * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+
+  return localStrokes.map((stroke) =>
+    stroke.map((pt) => {
+      if (shape.type === 'freehand') {
+        // Freehand points are stored in absolute normalized offsets around (0,0)
+        // scaled by width/height relative to 1.0
+        const sx = pt.x * shape.width;
+        const sy = pt.y * shape.height;
+        return {
+          x: Math.max(-0.98, Math.min(0.98, shape.x + sx * cos - sy * sin)),
+          y: Math.max(-0.98, Math.min(0.98, shape.y + sx * sin + sy * cos)),
+        };
+      }
+      const sx = pt.x * shape.width;
+      const sy = pt.y * shape.height;
+      return {
+        x: Math.max(-0.98, Math.min(0.98, shape.x + sx * cos - sy * sin)),
+        y: Math.max(-0.98, Math.min(0.98, shape.y + sx * sin + sy * cos)),
+      };
+    })
+  );
+}
+
+/**
+ * Converts shapes into scanner-safe ILDA points with blanking interpolation,
+ * corner dwell, and single-beam protection.
+ */
+export function optimizeShapesToIldaPoints(shapes: LaserShape[]): {
+  points: IldaPoint[];
+  report: SafetyReport;
+} {
+  const points: IldaPoint[] = [];
+
+  if (shapes.length === 0) {
+    return {
+      points: [
+        { x: 0, y: 0, r: 0, g: 0, b: 0, blanked: true },
+        { x: 0, y: 0, r: 0, g: 0, b: 0, blanked: true, lastPoint: true },
+      ],
+      report: {
+        pointCount: 2,
+        litPoints: 0,
+        blankedPoints: 2,
+        maxLitStep: 0,
+        maxBlankStep: 0,
+        estimatedFpsAt20Kpps: 10000,
+        status: 'ok',
+        warnings: ['Plátno je prázdné — exportuje se bezpečný zhasnutý snímek.'],
+      },
+    };
+  }
+
+  let cursor: Vec2 = { x: 0, y: 0 };
+  points.push({ x: 0, y: 0, r: 0, g: 0, b: 0, blanked: true });
+
+  for (const shape of shapes) {
+    const strokesNorm = transformShapeStrokesNorm(shape);
+    const rgb = hexToRgb(shape.color);
+
+    for (const strokeNorm of strokesNorm) {
+      if (strokeNorm.length < 2) continue;
+
+      const verts: Vec2[] = strokeNorm.map((p) => ({
+        x: normToIlda(p.x),
+        y: normToIlda(p.y),
+      }));
+
+      // Single-beam protection: skip degenerate tiny strokes
+      const minX = Math.min(...verts.map((v) => v.x));
+      const maxX = Math.max(...verts.map((v) => v.x));
+      const minY = Math.min(...verts.map((v) => v.y));
+      const maxY = Math.max(...verts.map((v) => v.y));
+      if (maxX - minX < 80 && maxY - minY < 80) {
+        continue;
+      }
+
+      const first = verts[0];
+
+      // 1. Blanked travel from cursor to stroke start
+      const travel = interpolateSegment(
+        cursor,
+        first,
+        CONSERVATIVE_SCANNER.maxBlankStep,
+        false
+      );
+      for (const p of travel) {
+        points.push({ x: p.x, y: p.y, r: 0, g: 0, b: 0, blanked: true });
+      }
+
+      // 2. Blanked settle dwell before laser ON
+      for (let d = 0; d < CONSERVATIVE_SCANNER.blankSettleDwell; d++) {
+        points.push({ x: first.x, y: first.y, r: 0, g: 0, b: 0, blanked: true });
+      }
+
+      // 3. Laser ON + start dwell
+      const startDwell =
+        shape.type === 'circle' || shape.type === 'freehand'
+          ? 1
+          : CONSERVATIVE_SCANNER.cornerDwell;
+      for (let d = 0; d < startDwell; d++) {
+        points.push({
+          x: first.x,
+          y: first.y,
+          r: rgb.r,
+          g: rgb.g,
+          b: rgb.b,
+          blanked: false,
+        });
+      }
+
+      // 4. Trace segments
+      for (let i = 1; i < verts.length; i++) {
+        const prev = verts[i - 1];
+        const next = verts[i];
+        const seg = interpolateSegment(
+          prev,
+          next,
+          CONSERVATIVE_SCANNER.maxLitStep,
+          false
+        );
+        for (const p of seg) {
+          points.push({
+            x: p.x,
+            y: p.y,
+            r: rgb.r,
+            g: rgb.g,
+            b: rgb.b,
+            blanked: false,
+          });
+        }
+
+        // Sharp corners need dwell; smooth curves (circle/freehand) don't need extra dwell
+        const isSmooth = shape.type === 'circle' || shape.type === 'freehand';
+        const dwellCount = isSmooth
+          ? i === verts.length - 1
+            ? 1
+            : 0
+          : i === verts.length - 1
+          ? CONSERVATIVE_SCANNER.cornerDwell
+          : CONSERVATIVE_SCANNER.cornerDwell - 1;
+
+        for (let d = 0; d < dwellCount; d++) {
+          points.push({
+            x: next.x,
+            y: next.y,
+            r: rgb.r,
+            g: rgb.g,
+            b: rgb.b,
+            blanked: false,
+          });
+        }
+        cursor = next;
+      }
+
+      // 5. Blanked settle at stroke end
+      for (let d = 0; d < CONSERVATIVE_SCANNER.blankSettleDwell; d++) {
+        points.push({
+          x: cursor.x,
+          y: cursor.y,
+          r: 0,
+          g: 0,
+          b: 0,
+          blanked: true,
+        });
+      }
+    }
+  }
+
+  // 6. Blanked return to center (0, 0)
+  const returnHome = interpolateSegment(
+    cursor,
+    { x: 0, y: 0 },
+    CONSERVATIVE_SCANNER.maxBlankStep,
+    false
+  );
+  for (const p of returnHome) {
+    points.push({ x: p.x, y: p.y, r: 0, g: 0, b: 0, blanked: true });
+  }
+  for (let d = 0; d < CONSERVATIVE_SCANNER.blankSettleDwell; d++) {
+    points.push({ x: 0, y: 0, r: 0, g: 0, b: 0, blanked: true });
+  }
+
+  points[points.length - 1] = {
+    ...points[points.length - 1],
+    blanked: true,
+    r: 0,
+    g: 0,
+    b: 0,
+    lastPoint: true,
+  };
+
+  const report = analyzeSafety(points);
+  return { points, report };
+}
+
+export function analyzeSafety(points: IldaPoint[]): SafetyReport {
+  let litPoints = 0;
+  let blankedPoints = 0;
+  let maxLitStep = 0;
+  let maxBlankStep = 0;
+
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i];
+    if (p.blanked) blankedPoints++;
+    else litPoints++;
+
+    if (i > 0) {
+      const prev = points[i - 1];
+      const step = Math.hypot(p.x - prev.x, p.y - prev.y);
+      if (p.blanked && prev.blanked) {
+        maxBlankStep = Math.max(maxBlankStep, step);
+      } else if (!p.blanked && !prev.blanked) {
+        maxLitStep = Math.max(maxLitStep, step);
+      }
+    }
+  }
+
+  const fps =
+    points.length > 0
+      ? Math.round((CONSERVATIVE_SCANNER.kpps / points.length) * 10) / 10
+      : 0;
+  const warnings: string[] = [];
+  let status: SafetyReport['status'] = 'ok';
+
+  if (points.length > CONSERVATIVE_SCANNER.hardMaxPoints) {
+    status = 'danger';
+    warnings.push(
+      `Příliš mnoho bodů (${points.length}). Při 20 kpps bude obraz silně blikat (${fps} FPS).`
+    );
+  } else if (points.length > CONSERVATIVE_SCANNER.recommendedMaxPoints) {
+    status = 'warning';
+    warnings.push(
+      `Vyšší počet bodů (${points.length}). Obnovovací frekvence je cca ${fps} FPS — obraz může lehce poblikávat.`
+    );
+  }
+
+  if (maxLitStep > CONSERVATIVE_SCANNER.maxLitStep * 1.2) {
+    status = 'danger';
+    warnings.push(
+      `Příliš velký skok při svítícím paprsku (${Math.round(maxLitStep)}).`
+    );
+  }
+
+  return {
+    pointCount: points.length,
+    litPoints,
+    blankedPoints,
+    maxLitStep: Math.round(maxLitStep),
+    maxBlankStep: Math.round(maxBlankStep),
+    estimatedFpsAt20Kpps: fps,
+    status,
+    warnings,
+  };
+}

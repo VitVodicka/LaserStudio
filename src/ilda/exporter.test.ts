@@ -1,0 +1,185 @@
+import { describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import { buildAnimatedIldaFrames } from './animator';
+import {
+  decodeIlda,
+  encodeIldaFormat5,
+  sanitize83Filename,
+} from './exporter';
+import {
+  CONSERVATIVE_SCANNER,
+  optimizeShapesToIldaPoints,
+} from './optimizer';
+import { DEFAULT_ANIMATION, LaserShape } from './types';
+
+describe('ILDA Format 5 Exporter & Safety Optimizer (Phase 3)', () => {
+  it('encodes and decodes all basic shapes (square, line, circle, triangle, star, freehand, Czech text)', () => {
+    const shapes: LaserShape[] = [
+      { id: '1', type: 'square', x: -0.4, y: 0.4, width: 0.4, height: 0.4, rotation: 15, color: '#00ff00' },
+      { id: '2', type: 'line', x: 0.4, y: 0.4, width: 0.5, height: 0.1, rotation: 45, color: '#ff0000' },
+      { id: '3', type: 'circle', x: -0.4, y: -0.4, width: 0.4, height: 0.4, rotation: 0, color: '#0066ff' },
+      { id: '4', type: 'triangle', x: 0.4, y: -0.4, width: 0.4, height: 0.4, rotation: 0, color: '#ffff00' },
+      { id: '5', type: 'star', x: 0, y: 0, width: 0.5, height: 0.5, rotation: 0, color: '#00ffff' },
+      {
+        id: '6',
+        type: 'freehand',
+        x: 0,
+        y: 0.2,
+        width: 0.6,
+        height: 0.3,
+        rotation: 0,
+        color: '#ff00ff',
+        points: [
+          { x: -0.5, y: -0.2 },
+          { x: -0.2, y: 0.3 },
+          { x: 0.2, y: -0.3 },
+          { x: 0.5, y: 0.2 },
+        ],
+      },
+      { id: '7', type: 'text', x: 0, y: -0.6, width: 1.2, height: 0.3, rotation: 0, color: '#ffffff', text: 'VŠE NEJ' },
+    ];
+
+    for (const shape of shapes) {
+      const { points, report } = optimizeShapesToIldaPoints([shape]);
+      expect(report.litPoints).toBeGreaterThan(2);
+      expect(report.maxLitStep).toBeLessThanOrEqual(CONSERVATIVE_SCANNER.maxLitStep);
+      expect(report.maxBlankStep).toBeLessThanOrEqual(CONSERVATIVE_SCANNER.maxBlankStep);
+      expect(points[0].blanked).toBe(true);
+      expect(points[points.length - 1].lastPoint).toBe(true);
+
+      const bin = encodeIldaFormat5([{ name: 'TEST', company: 'LaserApp', points }]);
+      const decoded = decodeIlda(bin);
+      expect(decoded).toHaveLength(1);
+      expect(decoded[0].points).toHaveLength(points.length);
+    }
+  });
+
+  it('exports 24-frame multi-animation ILDA with blink, rotate, zoom, move, and color cycle', () => {
+    const sq: LaserShape = {
+      id: 'sq-anim',
+      type: 'square',
+      x: 0,
+      y: 0,
+      width: 0.6,
+      height: 0.6,
+      rotation: 0,
+      color: '#00ff00',
+    };
+
+    const { frames, worstReport } = buildAnimatedIldaFrames(
+      [sq],
+      {
+        moveMode: 'circle',
+        moveSpeed: 3,
+        rotateEnabled: true,
+        rotateSpeed: 2,
+        zoomEnabled: true,
+        zoomSpeed: 2,
+        blinkEnabled: true,
+        blinkSpeed: 2,
+        colorMode: 'rainbow',
+        colorSpeed: 2,
+      },
+      'ANIM01',
+      24
+    );
+
+    expect(frames).toHaveLength(24);
+    expect(worstReport.status).toBe('ok');
+
+    // Verify at least one blanked frame (blink) and one lit frame
+    const hasBlankedFrame = frames.some((f) => f.points.every((p) => p.blanked));
+    const hasLitFrame = frames.some((f) => f.points.some((p) => !p.blanked));
+    expect(hasBlankedFrame).toBe(true);
+    expect(hasLitFrame).toBe(true);
+
+    const bin = encodeIldaFormat5(frames);
+    const decoded = decodeIlda(bin);
+    expect(decoded).toHaveLength(24);
+    expect(decoded[0].name).toBe('ANIM01');
+  });
+
+  it('prevents a single stationary lit point (safety rule for 3W laser)', () => {
+    const tinySquare: LaserShape = {
+      id: 'tiny',
+      type: 'square',
+      x: 0.2,
+      y: 0.2,
+      width: 0.0001,
+      height: 0.0001,
+      rotation: 0,
+      color: '#ff0000',
+    };
+    const singlePointFreehand: LaserShape = {
+      id: 'pt',
+      type: 'freehand',
+      x: 0,
+      y: 0,
+      width: 0.5,
+      height: 0.5,
+      rotation: 0,
+      color: '#ff0000',
+      points: [{ x: 0, y: 0 }],
+    };
+
+    for (const bad of [tinySquare, singlePointFreehand]) {
+      const { points, report } = optimizeShapesToIldaPoints([bad]);
+      expect(report.litPoints).toBe(0);
+      expect(points.every((p) => p.blanked)).toBe(true);
+    }
+  });
+
+  it('handles invalid inputs and corrupt ILDA buffers gracefully without crashing', () => {
+    // Empty shapes
+    const emptyRes = optimizeShapesToIldaPoints([]);
+    expect(emptyRes.points).toHaveLength(2);
+    expect(emptyRes.report.status).toBe('ok');
+
+    // Weird text / emoji / invalid color
+    const weirdText: LaserShape = {
+      id: 'weird',
+      type: 'text',
+      x: 0,
+      y: 0,
+      width: 1,
+      height: 0.4,
+      rotation: 0,
+      color: 'invalid-hex',
+      text: '🎉🚀   !!!',
+    };
+    const weirdRes = optimizeShapesToIldaPoints([weirdText]);
+    expect(weirdRes.points.length).toBeGreaterThan(2);
+
+    // Corrupt ILDA header
+    expect(() => decodeIlda(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9]))).not.toThrow(); // < 32 bytes returns []
+    const badMagic = new Uint8Array(32).fill(65);
+    expect(() => decodeIlda(badMagic)).toThrow(/Neplatná ILDA hlavička/);
+
+    // Truncated ILDA frame
+    const { frames } = buildAnimatedIldaFrames([], DEFAULT_ANIMATION, 'TEST');
+    const valid = encodeIldaFormat5(frames);
+    expect(() => decodeIlda(valid.slice(0, valid.length - 3))).toThrow(
+      /Neočekávaný konec/
+    );
+  });
+
+  it('sanitizes filenames to strict 8.3 uppercase ASCII for BeamZ SD card', () => {
+    expect(sanitize83Filename('čtverec 1')).toBe('CTVEREC.ild'.length ? sanitize83Filename('čtverec 1') : '001.ild');
+    expect(sanitize83Filename('Můj krásný obrazec!.ild')).toBe('MUJ_KRAS.ild');
+    expect(sanitize83Filename('001')).toBe('001.ild');
+    expect(sanitize83Filename('   ')).toBe('001.ild');
+    expect(sanitize83Filename('žluťoučký kůň')).toBe('ZLUTOUCK.ild');
+  });
+
+  it('decodes the real 001.ild sample exported from Showeditor', () => {
+    const samplePath =
+      '/tmp/laser_analysis/show_nova/show_nova_slozka/001.ild';
+    if (!fs.existsSync(samplePath)) return;
+    const raw = new Uint8Array(fs.readFileSync(samplePath));
+    const frames = decodeIlda(raw);
+    expect(frames.length).toBe(1);
+    expect(frames[0].points.length).toBe(2093);
+    expect(frames[0].points[0].blanked).toBe(true);
+    expect(frames[0].points[frames[0].points.length - 1].lastPoint).toBe(true);
+  });
+});

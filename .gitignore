@@ -1,0 +1,7 @@
+node_modules/
+release/*.exe
+release/win-unpacked/
+
+release/
+dist/
+node_modules/
