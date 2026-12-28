@@ -8,7 +8,11 @@ import {
 } from './exporter';
 import {
   CONSERVATIVE_SCANNER,
+  getShapeEditableVerticesNorm,
+  isPointNearShape,
   optimizeShapesToIldaPoints,
+  transformShapeStrokesNorm,
+  worldToLocalPoint,
 } from './optimizer';
 import { DEFAULT_ANIMATION, LaserShape } from './types';
 
@@ -223,5 +227,92 @@ describe('ILDA Format 5 Exporter & Safety Optimizer (Phase 3)', () => {
     expect(lit[0].x).toBeGreaterThan(0);
     expect(Math.abs(lit[0].y)).toBeLessThan(10);
     expect(lit[lit.length - 1].y).toBeGreaterThan(0);
+  });
+
+  it('ignores interior of hollow shapes so inner text can be selected', () => {
+    const circle: LaserShape = {
+      id: 'outer-circle',
+      type: 'circle',
+      x: 0,
+      y: 0,
+      width: 0.8,
+      height: 0.8,
+      rotation: 0,
+      color: '#00ff00',
+    };
+    const rect: LaserShape = {
+      id: 'outer-rect',
+      type: 'square',
+      x: 0,
+      y: 0,
+      width: 0.8,
+      height: 0.8,
+      rotation: 0,
+      color: '#00ff00',
+    };
+    const text: LaserShape = {
+      id: 'inner-text',
+      type: 'text',
+      x: 0,
+      y: 0,
+      width: 0.4,
+      height: 0.2,
+      rotation: 0,
+      color: '#ffff00',
+      text: 'AHOJ',
+    };
+
+    // Center inside circle/square should NOT match
+    expect(isPointNearShape(0, 0, circle)).toBe(false);
+    expect(isPointNearShape(0, 0, rect)).toBe(false);
+    // Outlines SHOULD match
+    expect(isPointNearShape(0.4, 0, circle)).toBe(true);
+    expect(isPointNearShape(0.4, 0, rect)).toBe(true);
+    // Text inside SHOULD match
+    expect(isPointNearShape(0, 0, text)).toBe(true);
+  });
+
+  it('generates 1, 2, and 3 stroke passes for thin, medium, and thick text', () => {
+    const base: LaserShape = {
+      id: 't1',
+      type: 'text',
+      x: 0,
+      y: 0,
+      width: 0.6,
+      height: 0.3,
+      rotation: 0,
+      color: '#00ff00',
+      text: 'A',
+    };
+    const thinStrokes = transformShapeStrokesNorm({ ...base, thickness: 'thin' });
+    const medStrokes = transformShapeStrokesNorm({ ...base, thickness: 'medium' });
+    const thickStrokes = transformShapeStrokesNorm({ ...base, thickness: 'thick' });
+
+    expect(medStrokes.length).toBe(thinStrokes.length * 2);
+    expect(thickStrokes.length).toBe(thinStrokes.length * 3);
+
+    const { report } = optimizeShapesToIldaPoints([{ ...base, thickness: 'thick' }]);
+    expect(report.maxLitStep).toBeLessThanOrEqual(CONSERVATIVE_SCANNER.maxLitStep);
+  });
+
+  it('exposes editable vertices and supports inverse world-to-local transforms', () => {
+    const sq: LaserShape = {
+      id: 'sq-edit',
+      type: 'square',
+      x: 0.1,
+      y: -0.1,
+      width: 0.6,
+      height: 0.4,
+      rotation: 30,
+      color: '#00ff00',
+    };
+    const verts = getShapeEditableVerticesNorm(sq);
+    expect(verts).not.toBeNull();
+    expect(verts).toHaveLength(4);
+
+    // Round-trip top-left corner through worldToLocalPoint
+    const local = worldToLocalPoint(verts![0].x, verts![0].y, sq);
+    expect(local.x).toBeCloseTo(-0.5, 4);
+    expect(local.y).toBeCloseTo(0.5, 4);
   });
 });

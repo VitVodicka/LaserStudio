@@ -110,88 +110,219 @@ function interpolateSegment(
 }
 
 /**
- * Returns local strokes (in normalized [-0.5, 0.5] relative to shape width/height)
- * for any supported shape type. Used by both canvas preview and ILDA optimizer.
+ * Returns editable local vertices (without duplicating the closing vertex) for polygonal shapes.
+ * Returns null for shapes that don't expose individual vertex dragging (e.g. text, circle).
  */
-export function getShapeLocalStrokes(shape: LaserShape): NormPoint[][] {
+export function getEditableLocalVertices(shape: LaserShape): {
+  vertices: NormPoint[];
+  closed: boolean;
+} | null {
+  if (shape.type === 'text' || shape.type === 'circle') {
+    return null;
+  }
+
+  if (shape.points && shape.points.length >= 2) {
+    const defaultClosed =
+      shape.type === 'square' || shape.type === 'triangle' || shape.type === 'star';
+    return {
+      vertices: shape.points.map((p) => ({ x: p.x, y: p.y })),
+      closed: shape.closed ?? defaultClosed,
+    };
+  }
+
   switch (shape.type) {
     case 'square':
-      return [
-        [
+      return {
+        vertices: [
           { x: -0.5, y: 0.5 },
           { x: 0.5, y: 0.5 },
           { x: 0.5, y: -0.5 },
           { x: -0.5, y: -0.5 },
-          { x: -0.5, y: 0.5 },
         ],
-      ];
+        closed: true,
+      };
     case 'line':
-      return [[{ x: -0.5, y: 0 }, { x: 0.5, y: 0 }]];
+      return {
+        vertices: [
+          { x: -0.5, y: 0 },
+          { x: 0.5, y: 0 },
+        ],
+        closed: false,
+      };
     case 'triangle':
-      return [
-        [
+      return {
+        vertices: [
           { x: 0, y: 0.5 },
           { x: 0.5, y: -0.5 },
           { x: -0.5, y: -0.5 },
-          { x: 0, y: 0.5 },
         ],
-      ];
-    case 'circle': {
-      const segs = 36;
-      const overlap = 2; // small overdraw so galvo scanners fully close the loop before blanking
-      const ring: NormPoint[] = [];
-      for (let i = 0; i <= segs + overlap; i++) {
-        const a = (i / segs) * Math.PI * 2;
-        ring.push({ x: Math.cos(a) * 0.5, y: Math.sin(a) * 0.5 });
-      }
-      return [ring];
-    }
+        closed: true,
+      };
     case 'star': {
       const pts: NormPoint[] = [];
       const spikes = 5;
-      for (let i = 0; i <= spikes * 2; i++) {
+      for (let i = 0; i < spikes * 2; i++) {
         const r = i % 2 === 0 ? 0.5 : 0.21;
         const a = (i / (spikes * 2)) * Math.PI * 2 + Math.PI / 2;
         pts.push({ x: Math.cos(a) * r, y: Math.sin(a) * r });
       }
-      return [pts];
+      return { vertices: pts, closed: true };
     }
-    case 'freehand': {
-      const raw = shape.points ?? [];
-      if (raw.length < 2) return [];
-      return [simplifyPolyline(raw, 0.012)];
-    }
-    case 'text':
-      return textToStrokes(shape.text ?? 'LASER');
+    case 'freehand':
+      return null;
   }
+}
+
+export function localToWorldPoint(pt: NormPoint, shape: LaserShape): NormPoint {
+  const rad = (shape.rotation * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const sx = pt.x * shape.width;
+  const sy = pt.y * shape.height;
+  return {
+    x: Math.max(-0.98, Math.min(0.98, shape.x + sx * cos - sy * sin)),
+    y: Math.max(-0.98, Math.min(0.98, shape.y + sx * sin + sy * cos)),
+  };
+}
+
+export function worldToLocalPoint(nx: number, ny: number, shape: LaserShape): NormPoint {
+  const rad = (-shape.rotation * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const dx = nx - shape.x;
+  const dy = ny - shape.y;
+  const rx = dx * cos - dy * sin;
+  const ry = dx * sin + dy * cos;
+  const w = Math.abs(shape.width) < 0.02 ? 0.02 : shape.width;
+  const h = Math.abs(shape.height) < 0.02 ? 0.02 : shape.height;
+  return {
+    x: rx / w,
+    y: ry / h,
+  };
+}
+
+export function getShapeEditableVerticesNorm(shape: LaserShape): NormPoint[] | null {
+  const editable = getEditableLocalVertices(shape);
+  if (!editable) return null;
+  return editable.vertices.map((p) => localToWorldPoint(p, shape));
+}
+
+/**
+ * Returns local strokes (in normalized [-0.5, 0.5] relative to shape width/height)
+ * for any supported shape type. Used by both canvas preview and ILDA optimizer.
+ */
+export function getShapeLocalStrokes(shape: LaserShape): NormPoint[][] {
+  if (shape.type === 'freehand') {
+    const raw = shape.points ?? [];
+    if (raw.length < 2) return [];
+    return [simplifyPolyline(raw, 0.012)];
+  }
+
+  if (shape.type === 'circle') {
+    const segs = 36;
+    const overlap = 2; // small overdraw so galvo scanners fully close the loop before blanking
+    const ring: NormPoint[] = [];
+    for (let i = 0; i <= segs + overlap; i++) {
+      const a = (i / segs) * Math.PI * 2;
+      ring.push({ x: Math.cos(a) * 0.5, y: Math.sin(a) * 0.5 });
+    }
+    return [ring];
+  }
+
+  if (shape.type === 'text') {
+    return textToStrokes(shape.text ?? 'LASER');
+  }
+
+  // Polygonal shapes (square, line, triangle, star) support custom edited vertices
+  const editable = getEditableLocalVertices(shape);
+  if (!editable || editable.vertices.length < 2) return [];
+  const stroke = editable.closed
+    ? [...editable.vertices, editable.vertices[0]]
+    : editable.vertices;
+  return [stroke];
+}
+
+export function getThicknessOffsets(shape: LaserShape): NormPoint[] {
+  const t = shape.thickness ?? 'thin';
+  if (t === 'thin') return [{ x: 0, y: 0 }];
+  const baseScale = Math.max(0.15, Math.min(1.0, shape.height));
+  if (t === 'medium') {
+    const o = Math.max(0.004, Math.min(0.01, baseScale * 0.016));
+    return [
+      { x: -o, y: -o * 0.5 },
+      { x: o, y: o * 0.5 },
+    ];
+  }
+  // thick (3 passes)
+  const o = Math.max(0.005, Math.min(0.014, baseScale * 0.022));
+  return [
+    { x: 0, y: 0 },
+    { x: -o, y: -o },
+    { x: o, y: o },
+  ];
 }
 
 export function transformShapeStrokesNorm(shape: LaserShape): NormPoint[][] {
   const localStrokes = getShapeLocalStrokes(shape);
-  const rad = (shape.rotation * Math.PI) / 180;
-  const cos = Math.cos(rad);
-  const sin = Math.sin(rad);
+  const offsets = getThicknessOffsets(shape);
+  const out: NormPoint[][] = [];
 
-  return localStrokes.map((stroke) =>
-    stroke.map((pt) => {
-      if (shape.type === 'freehand') {
-        // Freehand points are stored in absolute normalized offsets around (0,0)
-        // scaled by width/height relative to 1.0
-        const sx = pt.x * shape.width;
-        const sy = pt.y * shape.height;
-        return {
-          x: Math.max(-0.98, Math.min(0.98, shape.x + sx * cos - sy * sin)),
-          y: Math.max(-0.98, Math.min(0.98, shape.y + sx * sin + sy * cos)),
-        };
+  for (const offset of offsets) {
+    for (const stroke of localStrokes) {
+      out.push(
+        stroke.map((pt) => {
+          const w = localToWorldPoint(pt, shape);
+          return {
+            x: Math.max(-0.98, Math.min(0.98, w.x + offset.x)),
+            y: Math.max(-0.98, Math.min(0.98, w.y + offset.y)),
+          };
+        })
+      );
+    }
+  }
+  return out;
+}
+
+function distToSegment(px: number, py: number, a: NormPoint, b: NormPoint): number {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq === 0) return Math.hypot(px - a.x, py - a.y);
+  const t = Math.max(0, Math.min(1, ((px - a.x) * dx + (py - a.y) * dy) / lenSq));
+  return Math.hypot(px - (a.x + t * dx), py - (a.y + t * dy));
+}
+
+/**
+ * Hit-tests a normalized point against a shape.
+ * Hollow shapes (square, circle, triangle, star, line, freehand) only match near their outline
+ * so clicking inside them can select inner objects (like text inside a circle).
+ * Text matches its rotated bounding box so letters are easy to grab.
+ */
+export function isPointNearShape(
+  nx: number,
+  ny: number,
+  shape: LaserShape,
+  tolerance = 0.055
+): boolean {
+  if (shape.type === 'text') {
+    const local = worldToLocalPoint(nx, ny, shape);
+    const padX = shape.width > 0 ? 0.04 / shape.width : 0.1;
+    const padY = shape.height > 0 ? 0.04 / shape.height : 0.1;
+    return (
+      Math.abs(local.x) <= 0.5 + padX &&
+      Math.abs(local.y) <= 0.5 + padY
+    );
+  }
+
+  const strokes = transformShapeStrokesNorm(shape);
+  for (const stroke of strokes) {
+    for (let i = 1; i < stroke.length; i++) {
+      if (distToSegment(nx, ny, stroke[i - 1], stroke[i]) <= tolerance) {
+        return true;
       }
-      const sx = pt.x * shape.width;
-      const sy = pt.y * shape.height;
-      return {
-        x: Math.max(-0.98, Math.min(0.98, shape.x + sx * cos - sy * sin)),
-        y: Math.max(-0.98, Math.min(0.98, shape.y + sx * sin + sy * cos)),
-      };
-    })
-  );
+    }
+  }
+  return false;
 }
 
 /**

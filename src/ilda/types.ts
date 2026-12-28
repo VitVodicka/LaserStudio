@@ -34,6 +34,8 @@ export interface NormPoint {
   y: number;
 }
 
+export type StrokeThickness = 'thin' | 'medium' | 'thick';
+
 export interface LaserShape {
   id: string;
   type: ShapeType;
@@ -49,10 +51,14 @@ export interface LaserShape {
   rotation: number;
   /** Hex color, e.g. #00ff00 */
   color: string;
-  /** Points relative to shape center (used for freehand) */
+  /** Points relative to shape center (used for freehand or vertex-edited shapes) */
   points?: NormPoint[];
+  /** Whether custom points form a closed loop (for edited square/triangle/star) */
+  closed?: boolean;
   /** Text content (used for text shape) */
   text?: string;
+  /** Stroke thickness / multi-pass boldness (used for text & shapes) */
+  thickness?: StrokeThickness;
 }
 
 export type MoveAnimMode = 'none' | 'horizontal' | 'vertical' | 'circle';

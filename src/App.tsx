@@ -27,8 +27,12 @@ import {
 } from './ilda/animator';
 import { encodeIldaFormat5, sanitize83Filename } from './ilda/exporter';
 import {
+  getEditableLocalVertices,
+  getShapeEditableVerticesNorm,
+  isPointNearShape,
   optimizeShapesToIldaPoints,
   transformShapeStrokesNorm,
+  worldToLocalPoint,
 } from './ilda/optimizer';
 import {
   AnimationSettings,
@@ -38,6 +42,7 @@ import {
   MoveAnimMode,
   NormPoint,
   ShapeType,
+  StrokeThickness,
 } from './ilda/types';
 
 declare global {
@@ -68,8 +73,17 @@ const AUTOSAVE_KEY = 'laser_studio_autosave_v2';
 
 type Tool = 'select' | ShapeType;
 
+const THICKNESS_OPTIONS: { value: StrokeThickness; label: string }[] = [
+  { value: 'thin', label: 'Slabý' },
+  { value: 'medium', label: 'Střední' },
+  { value: 'thick', label: 'Silný' },
+];
+
+const HANDLE_HIT_RADIUS = 0.06;
+
 const TOOL_HINTS: Record<Tool, string> = {
-  select: 'Klikněte na tvar a tažením ho přesuňte. Vpravo můžete měnit velikost, otočení a animace.',
+  select:
+    'Klikněte na obrys tvaru nebo na text a přesuňte ho. Modré body lze tahat pro úpravu tvaru.',
   freehand: 'Držte levé tlačítko myši a kreslete libovolnou čáru od ruky.',
   line: 'Klikněte na plátno a tažením nakreslete rovnou čáru.',
   square: 'Klikněte na plátno a tažením nakreslete čtverec nebo obdélník.',
@@ -127,11 +141,12 @@ export default function App() {
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const dragRef = useRef<{
-    mode: 'draw' | 'freehand' | 'move';
+    mode: 'draw' | 'freehand' | 'move' | 'vertex';
     startNx: number;
     startNy: number;
     origShape?: LaserShape;
     rawPoints?: NormPoint[];
+    vertexIndex?: number;
   } | null>(null);
   const [draftShape, setDraftShape] = useState<LaserShape | null>(null);
   const previewPhaseRef = useRef<number>(0);
@@ -369,6 +384,27 @@ export default function App() {
           ctx.closePath();
           ctx.stroke();
           ctx.restore();
+
+          // Draggable vertex handles for polygonal shapes (square, triangle, line, star)
+          const editableVerts = getShapeEditableVerticesNorm(s);
+          if (editableVerts && tool === 'select') {
+            ctx.save();
+            for (const vp of editableVerts) {
+              const { px, py } = normToPx(vp.x, vp.y);
+              ctx.fillStyle = '#0f172a';
+              ctx.strokeStyle = '#38bdf8';
+              ctx.lineWidth = 2.5;
+              ctx.beginPath();
+              ctx.arc(px, py, 6.5, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
+              ctx.fillStyle = '#e0f2fe';
+              ctx.beginPath();
+              ctx.arc(px, py, 2.2, 0, Math.PI * 2);
+              ctx.fill();
+            }
+            ctx.restore();
+          }
         }
       }
 
@@ -409,7 +445,7 @@ export default function App() {
 
     rafId = requestAnimationFrame(render);
     return () => cancelAnimationFrame(rafId);
-  }, [shapes, anim, animated, draftShape, selectedId, showPoints, isPreviewPlaying]);
+  }, [shapes, anim, animated, draftShape, selectedId, showPoints, isPreviewPlaying, tool]);
 
   const getCanvasNorm = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -478,14 +514,38 @@ export default function App() {
       return;
     }
 
-    // Select & move
-    const hit = [...shapes]
-      .reverse()
-      .find(
-        (s) =>
-          Math.abs(nx - s.x) <= Math.max(0.15, s.width / 2) &&
-          Math.abs(ny - s.y) <= Math.max(0.15, s.height / 2)
-      );
+    // 1. Check draggable vertex handles of the currently selected shape first
+    if (selectedShape && !(isPreviewPlaying && animated)) {
+      const vertsNorm = getShapeEditableVerticesNorm(selectedShape);
+      if (vertsNorm) {
+        let bestIdx = -1;
+        let bestDist = HANDLE_HIT_RADIUS;
+        for (let i = 0; i < vertsNorm.length; i++) {
+          const d = Math.hypot(nx - vertsNorm[i].x, ny - vertsNorm[i].y);
+          if (d <= bestDist) {
+            bestDist = d;
+            bestIdx = i;
+          }
+        }
+        if (bestIdx !== -1) {
+          dragRef.current = {
+            mode: 'vertex',
+            startNx: nx,
+            startNy: ny,
+            origShape: {
+              ...selectedShape,
+              points: selectedShape.points?.map((p) => ({ ...p })),
+            },
+            vertexIndex: bestIdx,
+          };
+          return;
+        }
+      }
+    }
+
+    // 2. Hollow hit-test: clicking inside a square/circle/triangle/star does NOT select it,
+    // so text or other shapes placed inside can be clicked and selected freely.
+    const hit = [...shapes].reverse().find((s) => isPointNearShape(nx, ny, s));
 
     if (hit) {
       setSelectedId(hit.id);
@@ -563,6 +623,21 @@ export default function App() {
           height: h,
         });
       }
+    } else if (drag.mode === 'vertex' && drag.origShape && drag.vertexIndex !== undefined) {
+      const orig = drag.origShape;
+      const editable = getEditableLocalVertices(orig);
+      if (!editable) return;
+      const localPt = worldToLocalPoint(nx, ny, orig);
+      const nextPoints = editable.vertices.map((p, idx) =>
+        idx === drag.vertexIndex ? localPt : { x: p.x, y: p.y }
+      );
+      setShapes((prev) =>
+        prev.map((s) =>
+          s.id === orig.id
+            ? { ...s, points: nextPoints, closed: editable.closed }
+            : s
+        )
+      );
     } else if (drag.mode === 'move' && drag.origShape) {
       const dx = nx - drag.startNx;
       const dy = ny - drag.startNy;
@@ -591,7 +666,7 @@ export default function App() {
         setTool('select');
       }
       setDraftShape(null);
-    } else if (drag.mode === 'move' && drag.origShape) {
+    } else if ((drag.mode === 'move' || drag.mode === 'vertex') && drag.origShape) {
       setHistory((prev) => [
         ...prev.slice(-30),
         shapes.map((s) => (s.id === drag.origShape!.id ? drag.origShape! : s)),
@@ -832,28 +907,89 @@ export default function App() {
                     />
                   </div>
                 )}
+                {selectedShape.type === 'text' ? (
+                  <>
+                    <div className="slider-group">
+                      <span>
+                        Velikost textu: {Math.round(selectedShape.height * 100)} %
+                      </span>
+                      <input
+                        type="range"
+                        min={0.08}
+                        max={1.2}
+                        step={0.02}
+                        value={selectedShape.height}
+                        onChange={(e) => {
+                          const h = parseFloat(e.target.value);
+                          const ratio =
+                            selectedShape.height > 0
+                              ? selectedShape.width / selectedShape.height
+                              : 3;
+                          updateSelected({
+                            height: h,
+                            width: Math.max(0.1, Math.min(1.85, h * ratio)),
+                          });
+                        }}
+                      />
+                    </div>
+                    <div className="slider-group">
+                      <span>
+                        Šířka textu: {Math.round(selectedShape.width * 100)} %
+                      </span>
+                      <input
+                        type="range"
+                        min={0.15}
+                        max={1.85}
+                        step={0.05}
+                        value={selectedShape.width}
+                        onChange={(e) =>
+                          updateSelected({ width: parseFloat(e.target.value) })
+                        }
+                      />
+                    </div>
+                  </>
+                ) : (
+                  <div className="slider-group">
+                    <span>
+                      Zvětšení: {Math.round(selectedShape.width * 100)} %
+                    </span>
+                    <input
+                      type="range"
+                      min={0.1}
+                      max={1.8}
+                      step={0.05}
+                      value={selectedShape.width}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        const ratio =
+                          selectedShape.width > 0
+                            ? selectedShape.height / selectedShape.width
+                            : 1;
+                        updateSelected({
+                          width: v,
+                          height: Math.max(0.08, Math.min(1.8, v * ratio)),
+                        });
+                      }}
+                    />
+                  </div>
+                )}
                 <div className="slider-group">
-                  <span>
-                    Zvětšení: {Math.round(selectedShape.width * 100)} %
-                  </span>
-                  <input
-                    type="range"
-                    min={0.1}
-                    max={1.8}
-                    step={0.05}
-                    value={selectedShape.width}
-                    onChange={(e) => {
-                      const v = parseFloat(e.target.value);
-                      const ratio =
-                        selectedShape.width > 0
-                          ? selectedShape.height / selectedShape.width
-                          : 1;
-                      updateSelected({
-                        width: v,
-                        height: Math.max(0.08, Math.min(1.8, v * ratio)),
-                      });
-                    }}
-                  />
+                  <span>Tloušťka čáry:</span>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    {THICKNESS_OPTIONS.map((opt) => {
+                      const active = (selectedShape.thickness ?? 'thin') === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          className={`btn ${active ? 'active' : ''}`}
+                          style={{ flex: 1, padding: '6px 8px', fontSize: 13 }}
+                          onClick={() => updateSelected({ thickness: opt.value })}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
                 <div className="slider-group">
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -877,6 +1013,17 @@ export default function App() {
                     }
                   />
                 </div>
+                {selectedShape.points && selectedShape.type !== 'freehand' && (
+                  <button
+                    className="btn"
+                    style={{ width: '100%', fontSize: 12, padding: '6px 10px' }}
+                    onClick={() =>
+                      updateSelected({ points: undefined, closed: undefined })
+                    }
+                  >
+                    <RotateCcw size={13} /> Resetovat upravené body
+                  </button>
+                )}
               </div>
             </div>
           )}
